@@ -7,8 +7,8 @@
 通过命令行控制微信开发者工具，运行小程序自动化脚本。配套 Skill 支持 Codex、
 DeepSeek Harness、VS Code 中的 GitHub Copilot 和 Claude Code，安装后可供这些 Agent 调用。
 
-需要 Node.js **22+**。0.1.0 已在 Windows 验收；macOS 的路径和命令入口做了兼容处理，
-但还没有实测。
+需要 Node.js **22+**。0.1.0 已在 Windows 实机验收；0.1.1 在其之上只做了单元测试与打包
+验证，未重复实机验收。macOS 的路径和命令入口做了兼容处理，但还没有实测。
 
 使用前请自行安装微信开发者工具，准备可运行的小程序项目，并开启开发者工具的服务端口。
 需要微信登录时，请在开发者工具中完成。
@@ -77,13 +77,19 @@ JSON 模式向 stdout 输出一个 JSON 结果，日志和 npm 进度写入 stde
 
 ```bash
 weapp --version
-weapp help
+weapp help --compact                    # 按场景分组的精简清单
+weapp help --topic evidence             # 只看取证类命令
+weapp help --full                       # 完整描述与全部 flag
 weapp doctor --project /path/to/miniprogram
 weapp up --project /path/to/miniprogram
 weapp page --attach-only
 weapp shot --out shots/current.png --attach-only
 weapp run /path/to/scenario.mjs --project /path/to/miniprogram --attach-only
 ```
+
+`help` 默认输出精简清单，按场景分组（session、nav、inspect、evidence、interact、
+fixtures、conventions、lifecycle），顶部 `hint` 指向 Skill 文档并点名 `shot`；截图取证
+在 `evidence` 组，不确定命令时先跑 `weapp help --topic evidence`。
 
 CLI 按 `--project`、`WEAPP_PROJECT`、最近的 `.weapp.json`、最近的 `project.config.json`
 的顺序查找项目。端口默认是 9420，可用 `--port` / `WEAPP_PORT` 修改。
@@ -106,6 +112,43 @@ uni-app 项目请指向编译后的 `mp-weixin` 目录，不能直接用源码�
 
 PowerShell 中建议用 `@file` 传入 JSON，避免嵌套引号。
 
+`open`、`navigate`、`redirect` 只有在路径和 query 都到位时才返回成功。同一个 path 只改
+query 时，命令会等页面真正切换 query；页面始终保留旧 query 时，返回体带
+`warning: "query-mismatch"` 以及 `expectedQuery`、`actualQuery`。这通常是页面守卫了
+路由，可改用 `weapp eval "wx.reLaunch({url:'/pages/x?a=1'})"`，再用 `weapp page` 复核。
+
+`weapp data <keyPath>` 的 `found` 表示路径是否存在：字段值是 `null` 时 `found: true`；
+路径不存在或值为 `undefined` 时 `found: false`，并同时给出 `missing: true`。
+`weapp page` 把 `dataKeys`（数据字段）和 `methodKeys`（uni-app 合并进来的方法）分开列出。
+
+`weapp eval` 默认在逻辑层全局作用域执行，`this` 不是页面实例；要用 `this.xxx` 时加
+`--page`。返回体里的 `resultType` 说明 `result` 的类型，可解析的 JSON 字符串会额外给出
+`jsonValue`。`weapp input` 清空输入用 `--clear`：它会读回校验，未清空或读不回来都按断言失败返回
+（`input-clear-failed` / `input-clear-unverified`）。
+
+一个会话内顺序执行多步用 `batch`，避免每条命令重新连接开发者工具：
+
+```json
+{
+  "steps": [
+    { "command": "open", "args": ["pages/club-member/user/memberList?club_id=61"] },
+    { "command": "data", "args": ["memberList"] },
+    { "command": "input", "args": ["input[placeholder='搜索']"], "flags": { "value": "测试" } },
+    { "command": "shot", "flags": { "out": "shots/member.png" } }
+  ]
+}
+```
+
+```bash
+weapp batch --spec @steps.json
+```
+
+步骤复用同一个开发者工具会话；默认在该步失败时停止，需要继续跑完加
+`"continueOnError": true`。`up`、`run`、`lock` 等会切换或关闭会话的命令不能放进 `batch`。
+重启或首开开发者工具后要立刻做断言时，用
+`weapp up --restart --project <dir> --wait-ready <route|selector>`：等到路由或选择器就绪才返回。
+路由形式只比对 path，query 是否需要另行断言由调用方决定。
+
 交互是否成功要看业务结果，不能只看点击是否发出。页面数据和画面也需要分别检查。
 程序滚动不能代替真实手势，模拟器截图也不能作为真机验收结果。用法和检查建议见
 [Skill](skills/weapp-automation/SKILL.md) 及其中的参考资料。
@@ -117,7 +160,7 @@ weapp skills list --json
 weapp skills sync --dry-run --json
 weapp skills sync --yes
 weapp update --yes
-weapp update --version 0.1.0 --dry-run --json
+weapp update --version 0.1.1 --dry-run --json
 ```
 
 `sync` 把当前 CLI 自带的 Skill 资源同步到已安装的位置，不升级 npm 包。
@@ -147,7 +190,7 @@ npm uninstall -g weapp-automation-cli
 会尝试恢复。恢复过程中发现目标已被修改时，会留下文件供你手动处理。
 
 CLI 已卸载也可以清理 Skill，无需重新全局安装包，运行
-`npx weapp-automation-cli@0.1.0 skills uninstall --yes` 即可。
+`npx weapp-automation-cli@0.1.1 skills uninstall --yes` 即可。
 
 `npm uninstall` 不会清理 Agent 目录，备份也会保留，方便手动恢复。安装记录不存储凭据。
 旧的 `node .../skills/weapp-automation/scripts/weapp.mjs` 入口已停用，请改用 `weapp`。
@@ -191,8 +234,9 @@ Control WeChat DevTools from the command line and run mini-program automation
 scripts. The included skill supports Codex, DeepSeek Harness, GitHub Copilot in
 VS Code, and Claude Code.
 
-Requires Node.js **22+**. Version 0.1.0 has been tested on Windows. The code accounts
-for macOS paths and entrypoints, but macOS has not been tested yet.
+Requires Node.js **22+**. Version 0.1.0 passed acceptance testing on Windows; 0.1.1 adds
+unit and packaging verification only. The code accounts for macOS paths and entrypoints,
+but macOS has not been tested yet.
 
 Before you start, install WeChat DevTools, prepare a runnable mini-program project,
 and enable the DevTools service port. If WeChat sign-in is needed, complete it in
@@ -270,13 +314,20 @@ this tool are reused if unchanged. Downgrading a global package requires
 
 ```bash
 weapp --version
-weapp help
+weapp help --compact                    # grouped, one line per command
+weapp help --topic evidence             # only the evidence commands
+weapp help --full                       # full descriptions and every flag
 weapp doctor --project /path/to/miniprogram
 weapp up --project /path/to/miniprogram
 weapp page --attach-only
 weapp shot --out shots/current.png --attach-only
 weapp run /path/to/scenario.mjs --project /path/to/miniprogram --attach-only
 ```
+
+`help` prints a compact, task-grouped listing (session, nav, inspect, evidence,
+interact, fixtures, conventions, lifecycle). The `hint` at the top points at the
+skill document and names `shot`; screenshots live in the `evidence` group, so
+start with `weapp help --topic evidence` when you are unsure.
 
 The CLI looks for a project in this order, using `--project`, `WEAPP_PROJECT`,
 the nearest `.weapp.json`, then the nearest `project.config.json`. The port
@@ -303,6 +354,49 @@ port lock.
 
 In PowerShell, use `@file` to pass JSON without nested quotes.
 
+`open`, `navigate` and `redirect` only succeed once both the path and the query
+have arrived. When only the query changes, the command now waits for the page to
+adopt it; if the page keeps the previous query, the result carries
+`warning: "query-mismatch"` plus `expectedQuery` and `actualQuery`. A guarded
+route is the usual cause: fall back to
+`weapp eval "wx.reLaunch({url:'/pages/x?a=1'})"` and re-check with `weapp page`.
+
+`weapp data <keyPath>` reports `found: true` for a key whose value is `null`, and
+`found: false` with `missing: true` when the path is absent or `undefined`.
+`weapp page` lists `dataKeys` (data fields) and `methodKeys` (methods that uni-app
+merges into data) separately.
+
+`weapp eval` runs in the logic-layer global scope, so `this` is not the page; add
+`--page` to bind it. `resultType` describes `result`, and a JSON string also gets
+`jsonValue`. Clear a field with `weapp input --clear`, which reads the value back
+and fails the assertion when it is not empty or cannot be read
+(`input-clear-failed` / `input-clear-unverified`).
+
+Run several steps in one session with `batch`, instead of reconnecting DevTools
+for every command:
+
+```json
+{
+  "steps": [
+    { "command": "open", "args": ["pages/club-member/user/memberList?club_id=61"] },
+    { "command": "data", "args": ["memberList"] },
+    { "command": "input", "args": ["input[placeholder='search']"], "flags": { "value": "test" } },
+    { "command": "shot", "flags": { "out": "shots/member.png" } }
+  ]
+}
+```
+
+```bash
+weapp batch --spec @steps.json
+```
+
+Steps share one DevTools session and stop at the first failure unless
+`"continueOnError": true` is set. Commands that replace or close the session
+(`up`, `run`, `lock`) cannot be used inside `batch`. After a restart or first
+launch, use `weapp up --restart --project <dir> --wait-ready <route|selector>` to
+return only once the route or selector is ready. A route target compares the path
+only; assert the query separately when it matters.
+
 After an interaction, check the business result, not just whether a tap was sent.
 Check page data and the rendered page separately. Programmatic scrolling does not
 replace physical gestures, and simulator screenshots do not establish device
@@ -316,7 +410,7 @@ weapp skills list --json
 weapp skills sync --dry-run --json
 weapp skills sync --yes
 weapp update --yes
-weapp update --version 0.1.0 --dry-run --json
+weapp update --version 0.1.1 --dry-run --json
 ```
 
 `sync` copies the current CLI's skill resources to their installed locations
@@ -352,7 +446,7 @@ Installation manifests, full backups and transaction journals are stored in
 next write. Recovery leaves modified targets in place for you to handle manually.
 
 If the CLI is already uninstalled, run
-`npx weapp-automation-cli@0.1.0 skills uninstall --yes` to clean registered skills
+`npx weapp-automation-cli@0.1.1 skills uninstall --yes` to clean registered skills
 without reinstalling the global package.
 
 `npm uninstall` does not clean agent directories. Backups stay available for

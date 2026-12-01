@@ -21,11 +21,12 @@ import { withSession } from './lib/session.mjs';
 import { loadAutomator, probePort, lockPath, readLockInfo, PACKAGE_ROOT } from './lib/lock.mjs';
 import { describeElement, toBox } from './lib/selectors.mjs';
 import { queryRoot, chooseElement, textMatches, selectTextMatch } from './lib/interaction.mjs';
-import { nativeProbe, assessNativeNodes, validateNativeProbeOptions, validateNativeNodesSpec } from './lib/validation.mjs';
+import { nativeProbe, assessNativeNodes, validateNativeProbeOptions, validateNativeNodesSpec, readKeyPath } from './lib/validation.mjs';
 import { readNativeScroll, observeScroll, attemptSwipe } from './lib/scroll-check.mjs';
 import { createEvidence } from './lib/evidence.mjs';
 import { validateResultPath, validateArtifactPath } from './lib/result-path.mjs';
 import { readyFor, validateReadyAdapterSpec } from './lib/ready-adapter.mjs';
+import { splitRouteTarget, matchesRouteTarget, readySpecForTarget } from './lib/route.mjs';
 import {
   capturePngGuarded,
   writePng,
@@ -59,6 +60,13 @@ const BOOLEAN_FLAGS = new Set([
   'strict',
   'no-diagnostics',
   'attach-only',
+  // eval --page binds "this" to the current page instance; input --clear
+  // empties the field and verifies the readback; help --full/--compact
+  // choose the long or the (default) compact listing.
+  'page',
+  'clear',
+  'full',
+  'compact',
 ]);
 
 // Extra flags that may legitimately appear without a value (an empty style
@@ -105,6 +113,8 @@ const VALUE_FLAGS = new Set([
   'result-out',
   'evidence-dir',
   'evidence',
+  'topic',
+  'wait-ready',
 ]);
 
 const KNOWN_FLAGS = new Set([...BOOLEAN_FLAGS, ...VALUE_FLAGS, ...BARE_VALUE_FLAGS]);
@@ -240,6 +250,44 @@ function parseJsonArg(value, label) {
 }
 
 /**
+ * Describe an evaluate() result for the JSON envelope. The devtools protocol
+ * stringifies some values, so callers must know whether `result` needs a
+ * second JSON.parse; when the string parses as JSON the decoded value is
+ * returned as `jsonValue` to save that round trip.
+ *
+ * @param {unknown} result value returned by mp.evaluate()
+ * @returns {{resultType: string, jsonValue?: unknown}}
+ */
+function describeEvalResult(result) {
+  const resultType = result === null ? 'null' : Array.isArray(result) ? 'array' : typeof result;
+  if (resultType !== 'string') return { resultType };
+  const text = result.trim();
+  if (!text) return { resultType };
+  try {
+    return { resultType, jsonValue: JSON.parse(text) };
+  } catch {
+    // Plain text stays a string; nothing to decode.
+    return { resultType };
+  }
+}
+
+/**
+ * Read an element's current value. Custom components frequently do not
+ * expose value(), so an unreadable value is reported as null instead of
+ * failing an otherwise successful interaction.
+ *
+ * @param {object} element automator element
+ * @returns {Promise<string|null>} current value or null when unreadable
+ */
+async function readElementValue(element) {
+  try {
+    return await element.value();
+  } catch {
+    return null;
+  }
+}
+
+/**
  * The devtools protocol prepends "wx." itself, so `wx.showToast` becomes
  * `wx.wx.showToast not exists`. Accept both spellings and send the bare name.
  */
@@ -298,8 +346,9 @@ function pageInfo(page) {
   return page ? { path: page.path, query: page.query } : null;
 }
 
+
 async function changeRoute(session, method, target, waitMs) {
-  const expected = target ? String(target).split('?')[0].replace(/^\//, '') : null;
+  const expectedPath = splitRouteTarget(target).path;
   const settleMs = Number.isFinite(waitMs) && waitMs > 0 ? waitMs : 0;
   const NAV_TIMEOUT_MS = 10_000;
   // Only navigateTo can legitimately be on the stack but not current; the
@@ -371,42 +420,70 @@ async function changeRoute(session, method, target, waitMs) {
 
   while (Date.now() < deadline) {
     page = await session.mp.currentPage().catch(() => null);
-    if (page?.path === expected) {
+    if (matchesRouteTarget(page, target)) {
       return finish(page);
     }
     if (callState.error) {
       // Give the page a moment to appear even when automator reported timeout.
       await sleep(250);
       page = await session.mp.currentPage().catch(() => null);
-      if (page?.path === expected) {
+      if (matchesRouteTarget(page, target)) {
         return finish(page, { recovered: true, warning: callState.error.message });
       }
       if (allowStackRecovery) {
         const stack = await stackOf();
-        const landed = page ?? stack.find((p) => p.path === expected) ?? null;
+        // `page` was just checked against the target and did not match, so
+        // only a stack entry can justify recovery here. Falling back to page
+        // would report an unchanged page as a successful navigation.
+        const landed = stack.find((p) => matchesRouteTarget(p, target)) ?? null;
         if (landed) {
-          log(`[weapp] ${method} reported "${callState.error.message}" but ${expected} is on the page stack; continuing`);
+          log(`[weapp] ${method} reported "${callState.error.message}" but ${expectedPath} is on the page stack; continuing`);
           return finish(landed, { recovered: true, warning: callState.error.message });
         }
       }
-      throw mapDevtoolsError(callState.error);
+      // Keep the route evidence on the error: a guarded route and a route that
+      // never ran need different follow-up steps.
+      const failure = mapDevtoolsError(callState.error);
+      failure.data = {
+        ...(failure.data && typeof failure.data === 'object' ? failure.data : {}),
+        target,
+        expected: expectedPath,
+        expectedPath,
+        expectedQuery: splitRouteTarget(target).query,
+        current: pageInfo(page),
+      };
+      throw failure;
     }
     await sleep(150);
   }
 
   page = await session.mp.currentPage().catch(() => null);
-  if (page?.path === expected) {
+  if (matchesRouteTarget(page, target)) {
     return finish(page);
   }
   if (allowStackRecovery) {
     const stack = await stackOf();
-    const landed = stack.find((p) => p.path === expected) ?? null;
+    const landed = stack.find((p) => matchesRouteTarget(p, target)) ?? null;
     if (landed) {
       return finish(landed, {
         recovered: true,
         warning: callState.error?.message ?? 'navigation callback did not settle in time',
       });
     }
+  }
+  // The path arrived but the query never changed (the page was already on
+  // this path before the call). Report it explicitly instead of returning a
+  // silent success, so the caller can stop trusting page.query.
+  const requestedQuery = splitRouteTarget(target).query;
+  if (page && page.path === expectedPath) {
+    return finish(page, {
+      warning: 'query-mismatch',
+      expectedQuery: requestedQuery,
+      actualQuery: page.query ?? {},
+      hint:
+        'the page never adopted the requested query; if the route is guarded, ' +
+        'fall back to weapp eval "wx.reLaunch({url:...})" and re-check with weapp page',
+    });
   }
   const stack = await stackOf();
   throw new CliError(
@@ -415,7 +492,9 @@ async function changeRoute(session, method, target, waitMs) {
     {
       exitCode: EXIT.RUNTIME,
       code: 'navigation-timeout',
-      data: { target, expected, current: pageInfo(page), stack: stack.map(pageInfo) },
+      // `expected` is kept for callers written before the query check;
+      // `expectedPath` names the same value explicitly.
+      data: { target, expected: expectedPath, expectedPath, expectedQuery: requestedQuery, current: pageInfo(page), stack: stack.map(pageInfo) },
     },
   );
 }
@@ -855,62 +934,239 @@ function nativeMethods(nativeApi) {
   return [...names].sort();
 }
 
+/* ---------------------------------------------------------------- help data */
+
+// Help is grouped by task because the flat list buried evidence commands
+// (shot, probe, assert-nodes) at the end, where they were easy to miss.
+// `group` also selects `weapp help --topic <id>`.
+const HELP_GROUPS = {
+  session: 'Session and connection',
+  nav: 'Page navigation',
+  inspect: 'Page and element inspection',
+  evidence: 'Assertions, readiness and evidence',
+  interact: 'Interaction and input',
+  fixtures: 'Mocks and audits',
+  conventions: 'Conventions and global options',
+  lifecycle: 'Install and maintenance',
+};
+
+// `short` is the default one-line listing, `long` the `--full` description.
+// output/diagnostics/targeting are conventions rather than subcommands; they
+// stay listed so existing help consumers keep finding them.
+const HELP_COMMANDS = [
+  { group: 'session', name: 'up', short: 'up - attach, or launch when the port is closed', long: 'up - attach, or launch when the port is closed (--launch alias; --restart closes and relaunches; --wait-ready <route|selector> returns only after the page is ready)' },
+  { group: 'session', name: 'batch', short: 'batch --spec @file - run several commands in one session', long: 'batch --spec @file - run steps in one devtools session: {steps:[{command,args?,flags?,label?}],continueOnError?}; stops at the first failure and reports one envelope' },
+  { group: 'session', name: 'doctor', short: 'doctor - environment self-check', long: 'doctor - environment self-check (devtools cli, project, appid, port, automator)' },
+  { group: 'session', name: 'status', short: 'status - alias for doctor', long: 'status - alias for doctor' },
+  { group: 'session', name: 'run', short: 'run <script.mjs> - run a scenario script', long: 'run <script.mjs> [--run-timeout ms] [--keep-mocks]' },
+  { group: 'session', name: 'lock', short: 'lock status|clear - inspect or clear the port lock', long: 'lock status|clear [--force] - inspect/clear the per-port lock' },
+  { group: 'session', name: 'native', short: 'native <action> - native automation action', long: 'native <action> [--data <json|@file>|--url <url>]' },
+  { group: 'session', name: 'ticket', short: 'ticket get|set|refresh - preview ticket', long: 'ticket get|set <value>|refresh' },
+  { group: 'nav', name: 'open', short: 'open <pagePath?query> - reLaunch (path and query verified)', long: 'open <pagePathWithQuery> via reLaunch; the target counts as reached only when path and every requested query field match' },
+  { group: 'nav', name: 'navigate', short: 'navigate <pagePath?query> - navigateTo (path and query verified)', long: 'navigate <pagePathWithQuery> via navigateTo; a same path with a new query waits for the query to change' },
+  { group: 'nav', name: 'redirect', short: 'redirect <pagePath?query> - redirectTo', long: 'redirect <pagePathWithQuery> via redirectTo; path and query are verified' },
+  { group: 'nav', name: 'switch-tab', short: 'switch-tab <pagePath> - switch to a tabbar page', long: 'switch-tab <pagePath> via switchTab' },
+  { group: 'nav', name: 'back', short: 'back - navigateBack one page', long: 'back - navigateBack; reports noop when the stack has a single page' },
+  { group: 'nav', name: 'stack', short: 'stack - page stack paths and queries', long: 'stack - page stack paths/queries' },
+  { group: 'inspect', name: 'page', short: 'page - current path, query, size, data keys', long: 'page - current path, query, size, data keys and method keys (uni-app merges methods into data)' },
+  { group: 'inspect', name: 'data', short: 'data [keyPath] - page data (dotted path)', long: 'data [keyPath] - page data (dotted path supported); found:false means the path is absent, missing repeats it' },
+  { group: 'inspect', name: 'eval', short: 'eval <expr|@file> - logic-layer evaluation', long: 'eval <expression|@file> - evaluate in the logic layer global scope (--raw for a full function; --page binds this to the page instance); resultType tells you when result is a JSON string' },
+  { group: 'inspect', name: 'find', short: 'find <selector> - element size/offset/text', long: 'find <selector> [--index n] - element size/offset/text/style (--assert to fail when missing)' },
+  { group: 'inspect', name: 'find-all', short: 'find-all <selector> - list matching elements', long: 'find-all <selector> - list matching elements (--assert to fail when empty)' },
+  { group: 'inspect', name: 'find-text', short: 'find-text <text> - locate by visible text', long: 'find-text <text> [--exact] [--tag text|button|view] [--limit n]' },
+  { group: 'evidence', name: 'shot', short: 'shot [--out file] - screenshot evidence', long: 'shot [--out file] [--selector sel] [--index n] [--pad px] [--baseline dir|file] [--mask sel1,sel2] [--threshold pct] [--settle-ms ms]; default target is .weapp-shots/' },
+  { group: 'evidence', name: 'probe', short: 'probe <sel|--spec @file> - native geometry/style snapshot', long: 'probe <selector> or --spec @file - native geometry/style/dataset snapshot (read-only)' },
+  { group: 'evidence', name: 'assert-nodes', short: 'assert-nodes --spec @file - rect/style/content assertions', long: 'assert-nodes --spec @file - joint business key, actual rect/style/content and coverage assertions' },
+  { group: 'evidence', name: 'ready', short: 'ready --spec @file - route/data/selector readiness', long: 'ready --spec @file - combine route/data/selector/native-layout/scroll stable conditions' },
+  { group: 'interact', name: 'tap', short: 'tap <selector> - tap an element', long: 'tap <selector> [--index n] [--wait-for sel] [--wait-gone]' },
+  { group: 'interact', name: 'tap-text', short: 'tap-text <text> - tap by visible text', long: 'tap-text <text> [--exact] [--tag text|button|view] [--index n] [--wait-for sel] [--wait-gone]' },
+  { group: 'interact', name: 'input', short: 'input <selector> --value <text> | --clear', long: 'input <selector> [--index n] --value <text> | --clear [--confirm] [--blur]; --clear fails when the field does not read back empty (input-clear-failed) or cannot be read back (input-clear-unverified); actual is always echoed' },
+  { group: 'interact', name: 'trigger', short: 'trigger <selector> --type <event> - emit an event', long: 'trigger <selector> [--index n] --type <event> [--detail <json|@file>]' },
+  { group: 'interact', name: 'wait-for', short: 'wait-for <selector> - wait until present (--gone)', long: 'wait-for <selector> [--gone] [--wait-timeout ms] [--interval ms]' },
+  { group: 'interact', name: 'scroll', short: 'scroll --top <px> [--selector <scroll-view>]', long: 'scroll --top <px> [--selector <scroll-view>] [--index n]' },
+  { group: 'interact', name: 'swipe', short: 'swipe <scroll-view> --spec @file - SDK touch attempt', long: 'swipe <scroll-view> --spec @file - SDK touch attempt plus measured displacement; real gesture remains uncovered' },
+  { group: 'interact', name: 'scroll-observe', short: 'scroll-observe [--spec @file] - native offset trace', long: 'scroll-observe [--spec @file] - native offset trace; no input dispatch' },
+  { group: 'fixtures', name: 'mock', short: 'mock <wxApi> <json|@file> - stub a wx API', long: 'mock <wxApi> <json|@file> [--fn <body|@file>]' },
+  { group: 'fixtures', name: 'restore', short: 'restore <wxApi> - restore a stubbed API', long: 'restore <wxApi> - restore a stubbed wx API' },
+  { group: 'fixtures', name: 'audit', short: 'audit report|stop - DevTools audit results', long: 'audit [report|stop] [--out file] - stop/fetch an audit started in DevTools' },
+  { group: 'conventions', name: 'output', short: 'output - --result-out file.json exports the full envelope', long: '--result-out result.json exports full JSON-safe output; stdout preview has explicit truncation metadata' },
+  { group: 'conventions', name: 'diagnostics', short: 'diagnostics - --evidence-dir dir / --no-diagnostics', long: '--evidence-dir dir saves failure state/screenshot; --no-diagnostics disables sensitive snapshots' },
+  { group: 'conventions', name: 'targeting', short: 'targeting - --strict / --within <unique-container>', long: 'tap/tap-text/input/trigger --strict --within <unique-container> prevent ambiguous targets' },
+  { group: 'lifecycle', name: 'install', short: 'install - install skills for the detected agents', long: 'install - detect agents and install shared or copied skills (weapp install --help)' },
+  { group: 'lifecycle', name: 'skills', short: 'skills list|sync|uninstall - manage skills', long: 'skills list|sync|uninstall - manage registered agent skills' },
+  { group: 'lifecycle', name: 'update', short: 'update - update the global CLI and sync skills', long: 'update - update global CLI and synchronize registered skills' },
+];
+
+const HELP_NOTES = [
+  'stdout is always one JSON envelope; logs go to stderr',
+  'exit codes: 0 ok, 1 runtime, 2 assertion, 3 unreachable, 4 config',
+  'normal commands never call MiniProgram.close(); up --restart is the explicit exception',
+  'use @file for JSON on PowerShell (nested quotes are fragile)',
+  'navigation verifies the query as well as the path; a same-path query change ends as warning: query-mismatch',
+  'eval runs in the logic layer global scope unless --page binds this to the page instance',
+  'input --clear empties the field and fails when the value does not read back empty or cannot be read back',
+  'batch reuses one devtools session for its steps; step flags are JSON values, not shell flags',
+];
+
+// Commands that may run inside `weapp batch`. Session/lifecycle commands
+// (up, run, lock, help, ...) are excluded because they would replace the
+// shared session or read argv instead of step flags.
+const BATCH_COMMANDS = new Set([
+  'open', 'navigate', 'redirect', 'switch-tab', 'back', 'stack',
+  'page', 'data', 'eval',
+  'find', 'find-all', 'find-text',
+  'tap', 'tap-text', 'input', 'trigger', 'wait-for',
+  'probe', 'assert-nodes', 'ready', 'swipe', 'scroll-observe', 'scroll',
+  'shot', 'mock', 'restore', 'native', 'audit', 'ticket',
+]);
+
+/**
+ * Normalize a command handler result for the batch report.
+ *
+ * Handlers either return {exitCode, code, message, data} (assertions and
+ * visual checks) or a plain data object; batch needs one shape for both.
+ *
+ * @param {unknown} raw handler return value
+ * @returns {{exitCode: number, code: string|null, message: string|null, data: unknown}}
+ */
+function normalizeStepResult(raw) {
+  if (raw && typeof raw === 'object' && typeof raw.exitCode === 'number') {
+    return { exitCode: raw.exitCode, code: raw.code ?? null, message: raw.message ?? null, data: raw.data ?? null };
+  }
+  return { exitCode: EXIT.OK, code: null, message: null, data: raw ?? null };
+}
+
+/**
+ * Validate a batch spec before any devtools connection is opened, so a typo
+ * cannot leave a half-executed run behind.
+ *
+ * Expected shape:
+ *   { steps: [{ command, args?, flags?, label? }], continueOnError?: false }
+ *
+ * @param {unknown} spec parsed --spec JSON
+ * @returns {Array<{command: string, args: string[], flags: object, label: string|null}>}
+ */
+function validateBatchSpec(spec) {
+  if (!spec || typeof spec !== 'object' || Array.isArray(spec)) {
+    throw configError('batch spec must be an object with a steps array', 'bad-spec');
+  }
+  const unknown = Object.keys(spec).filter((key) => !['steps', 'continueOnError'].includes(key));
+  if (unknown.length) throw configError('batch spec has unknown fields: ' + unknown.join(', '), 'bad-spec');
+  if (spec.continueOnError !== undefined && typeof spec.continueOnError !== 'boolean') {
+    throw configError('batch.continueOnError must be a boolean', 'bad-spec');
+  }
+  if (!Array.isArray(spec.steps) || !spec.steps.length) {
+    throw configError('batch.steps must be a non-empty array', 'bad-spec');
+  }
+  return spec.steps.map((step, index) => {
+    const label = 'batch.steps[' + index + ']';
+    if (!step || typeof step !== 'object' || Array.isArray(step)) {
+      throw configError(label + ' must be an object', 'bad-spec');
+    }
+    const extra = Object.keys(step).filter((key) => !['command', 'args', 'flags', 'label'].includes(key));
+    if (extra.length) throw configError(label + ' has unknown fields: ' + extra.join(', '), 'bad-spec');
+    if (typeof step.command !== 'string' || !step.command) {
+      throw configError(label + '.command must be a non-empty string', 'bad-spec');
+    }
+    if (!BATCH_COMMANDS.has(step.command)) {
+      throw configError(
+        label + '.command "' + step.command + '" cannot run inside batch. Allowed: ' + [...BATCH_COMMANDS].join(', '),
+        'bad-spec',
+      );
+    }
+    const args = step.args ?? [];
+    if (!Array.isArray(args) || args.some((arg) => typeof arg !== 'string')) {
+      throw configError(label + '.args must be an array of strings', 'bad-spec');
+    }
+    const stepFlags = step.flags ?? {};
+    if (!stepFlags || typeof stepFlags !== 'object' || Array.isArray(stepFlags)) {
+      throw configError(label + '.flags must be an object', 'bad-spec');
+    }
+    // Step flags bypass main()'s validateFlags, so this loop is the only guard
+    // against typos and against values the handlers cannot read.
+    const normalized = {};
+    for (const [key, value] of Object.entries(stepFlags)) {
+      // __session/__command are internal plumbing owned by batch.
+      if (key.startsWith('__')) throw configError(label + '.flags.' + key + ' is reserved', 'bad-spec');
+      if (!KNOWN_FLAGS.has(key)) {
+        throw configError(label + '.flags.' + key + ' is not a known flag. Run "weapp help --full" for supported flags.', 'bad-spec');
+      }
+      if (BOOLEAN_FLAGS.has(key)) {
+        if (typeof value === 'boolean') normalized[key] = value;
+        else if (value === 'true' || value === '1') normalized[key] = true;
+        else if (value === 'false' || value === '0') normalized[key] = false;
+        else throw configError(label + '.flags.' + key + ' must be a boolean', 'bad-spec');
+      } else {
+        // Value flags: JSON numbers are normalized to the string form the
+        // handlers (and the command line) use.
+        if (typeof value === 'number' && Number.isFinite(value)) normalized[key] = String(value);
+        else if (typeof value === 'string') normalized[key] = value;
+        else throw configError(label + '.flags.' + key + ' must be a string or a finite number', 'bad-spec');
+      }
+    }
+    if (step.label !== undefined && typeof step.label !== 'string') {
+      throw configError(label + '.label must be a string', 'bad-spec');
+    }
+    return { command: step.command, args, flags: normalized, label: step.label ?? null };
+  });
+}
+
+/**
+ * Build the `weapp help` payload.
+ *
+ * The default listing is compact (one short line per command) and grouped by
+ * task; --full swaps in the long descriptions and --topic narrows the listing
+ * to one group. Unknown topics are a configuration error so typos cannot
+ * silently return an empty list.
+ *
+ * @param {Record<string, unknown>} flags parsed CLI flags (topic/full/compact)
+ * @returns {object} help payload placed in the JSON envelope data
+ */
+function buildHelp(flags = {}) {
+  const topic = stringFlag(flags, 'topic');
+  if (topic && !Object.hasOwn(HELP_GROUPS, topic)) {
+    throw configError(
+      'unknown help topic: ' + topic + '. Topics: ' + Object.keys(HELP_GROUPS).join(', '),
+      'bad-topic',
+    );
+  }
+  const full = boolFlag(flags, 'full');
+  if (full && boolFlag(flags, 'compact')) {
+    throw configError('--compact cannot be combined with --full', 'conflicting-flags');
+  }
+  const rows = HELP_COMMANDS.filter((row) => !topic || row.group === topic);
+  const commands = {};
+  for (const row of rows) commands[row.name] = full ? row.long : row.short;
+  const groups = {};
+  for (const [id, title] of Object.entries(HELP_GROUPS)) {
+    if (topic && id !== topic) continue;
+    const names = HELP_COMMANDS.filter((row) => row.group === id).map((row) => row.name);
+    if (names.length) groups[id] = { title, commands: names };
+  }
+  return {
+    hint: '完整玩法与踩坑见 skills/weapp-automation/SKILL.md；截图取证用 shot（默认产物在 .weapp-shots/）。完整描述用 weapp help --full，按场景查看用 weapp help --topic <id>。',
+    usage: 'weapp <command> [args] [--flags]',
+    // Highlighted as the first screen: the commands a regression run needs first.
+    highlights: ['up', 'page', 'data', 'shot', 'eval', 'tap', 'tap-text', 'input'],
+    topic: topic ?? null,
+    topics: Object.keys(HELP_GROUPS).map((id) => ({
+      topic: id,
+      title: HELP_GROUPS[id],
+      commands: HELP_COMMANDS.filter((row) => row.group === id).length,
+    })),
+    groups,
+    commands,
+    notes: HELP_NOTES,
+    packageRoot: PACKAGE_ROOT,
+    version: PACKAGE.version,
+  };
+}
+
 /* ------------------------------------------------------------------ commands */
 
 const commands = {
-  help() {
-    return {
-      usage: 'weapp <command> [args] [--flags]',
-      commands: {
-        install: 'install - detect agents and install shared or copied skills (weapp install --help)',
-        skills: 'skills list|sync|uninstall - manage registered agent skills',
-        update: 'update - update global CLI and synchronize registered skills',
-        doctor: 'environment self-check',
-        up: 'attach, or launch when the port is closed (--launch alias; --restart closes and relaunches)',
-        open: 'open <pagePathWithQuery> via reLaunch',
-        navigate: 'navigate <pagePathWithQuery> via navigateTo',
-        redirect: 'redirect <pagePathWithQuery> via redirectTo',
-        'switch-tab': 'switch-tab <pagePath> via switchTab',
-        back: 'navigateBack',
-        stack: 'page stack paths/queries',
-        page: 'current page path, query, size, data keys',
-        data: 'data [keyPath] - page data (dotted path supported)',
-        eval: 'eval <expression|@file> - evaluate in the logic layer (--raw for a full function)',
-        find: 'find <selector> [--index n] - element size/offset/text/style (--assert to fail when missing)',
-        'find-all': 'find-all <selector> - list matching elements (--assert to fail when empty)',
-        'find-text': 'find-text <text> [--exact] [--tag text|button|view] [--limit n]',
-        tap: 'tap <selector> [--index n] [--wait-for sel] [--wait-gone]',
-        'tap-text': 'tap-text <text> [--exact] [--tag text|button|view] [--index n] [--wait-for sel] [--wait-gone]',
-        input: 'input <selector> [--index n] --value <text> [--confirm] [--blur]',
-        'wait-for': 'wait-for <selector> [--gone] [--wait-timeout ms] [--interval ms]',
-        probe: 'probe <selector> or --spec @file - native geometry/style/dataset snapshot (read-only)',
-        'assert-nodes': 'assert-nodes --spec @file - joint business key, actual rect/style/content and coverage assertions',
-        ready: 'ready --spec @file - combine route/data/selector/native-layout/scroll stable conditions',
-        swipe: 'swipe <scroll-view> --spec @file - SDK touch attempt plus measured displacement; real gesture remains uncovered',
-        'scroll-observe': 'scroll-observe [--spec @file] - native offset trace; no input dispatch',
-        output: '--result-out result.json exports full JSON-safe output; stdout preview has explicit truncation metadata',
-        diagnostics: '--evidence-dir dir saves failure state/screenshot; --no-diagnostics disables sensitive snapshots',
-        targeting: 'tap/tap-text/input/trigger --strict --within <unique-container> prevent ambiguous targets',
-        trigger: 'trigger <selector> [--index n] --type <event> [--detail <json|@file>]',
-        scroll: 'scroll --top <px> [--selector <scroll-view>] [--index n]',
-        shot: 'shot [--out file] [--selector sel] [--index n] [--pad px] [--baseline dir|file] [--mask sel1,sel2] [--threshold pct] [--settle-ms ms]',
-        mock: 'mock <wxApi> <json|@file> [--fn <body|@file>]',
-        restore: 'restore <wxApi>',
-        audit: 'audit [report|stop] [--out file] - stop/fetch an audit started in DevTools',
-        native: 'native <action> [--data <json|@file>|--url <url>]',
-        ticket: 'ticket get|set <value>|refresh',
-        run: 'run <script.mjs> [--run-timeout ms] [--keep-mocks]',
-        lock: 'lock status|clear [--force] - inspect/clear the per-port lock',
-      },
-      notes: [
-        'stdout is always one JSON envelope; logs go to stderr',
-        'exit codes: 0 ok, 1 runtime, 2 assertion, 3 unreachable, 4 config',
-        'normal commands never call MiniProgram.close(); up --restart is the explicit exception',
-        'use @file for JSON on PowerShell (nested quotes are fragile)',
-      ],
-      packageRoot: PACKAGE_ROOT,
-      version: PACKAGE.version,
-    };
+  help(ctx = {}) {
+    return buildHelp(ctx.flags ?? {});
   },
 
   async doctor({ config }) {
@@ -963,16 +1219,50 @@ const commands = {
     };
   },
 
+  // `weapp status` used to fail as unknown-command even though doctor answers
+  // exactly what people mean by status; keep one implementation.
+  async status(ctx) {
+    return commands.doctor(ctx);
+  },
+
   async up({ config, flags }) {
+    const waitReadyTarget = stringFlag(flags, 'wait-ready');
+    const waitTimeout = numberFlag(flags, 'wait-timeout', 10_000, { min: 1, max: 600_000 });
     return withSession(config, flags, async (session) => {
       const page = await session.mp.currentPage();
-      return {
+      const snapshot = {
         mode: session.mode,
         port: config.port,
         projectRoot: session.projectRoot,
+        // Attach cannot read the opened project back from devtools, so expose
+        // the resolved project path next to the miniprogram root instead of
+        // leaving projectRoot:null unexplained.
+        projectPath: config.projectPath ?? null,
         projectCheck: session.projectCheck,
         cliOutput: session.cliOutput,
         page: page ? { path: page.path, query: page.query } : null,
+      };
+      if (!snapshot.projectRoot) {
+        snapshot.projectRootSource = snapshot.projectPath ? 'unresolved' : 'no-project';
+      }
+      if (!waitReadyTarget) return snapshot;
+
+      // --restart returns as soon as devtools answers, so callers had to add
+      // their own sleep before the first assertion. Wait for real evidence.
+      const ready = await readyFor(session.mp, {
+        ...readySpecForTarget(waitReadyTarget),
+        timeoutMs: waitTimeout,
+        // validateReadinessSpec rejects stableWindowMs > timeoutMs, so clamp it:
+        // a tiny --wait-timeout should report a timeout, not a config error.
+        stableWindowMs: Math.min(200, waitTimeout),
+      });
+      const result = { ...snapshot, waitReady: { target: waitReadyTarget, timeoutMs: waitTimeout, ...ready } };
+      if (ready.status === 'passed') return result;
+      return {
+        exitCode: EXIT.ASSERT,
+        code: 'readiness-timeout',
+        message: 'up --wait-ready ' + waitReadyTarget + ' did not become ready within ' + waitTimeout + 'ms',
+        data: result,
       };
     });
   },
@@ -1032,11 +1322,17 @@ const commands = {
     return withSession(config, flags, async (session) => {
       const page = await currentPageOrThrow(session.mp);
       const data = (await page.data().catch(() => null)) ?? {};
+      const keys = Object.keys(data);
+      // uni-app merges page methods into the data object, so listing every
+      // key as dataKeys made handleChangeClub/openMore look like data fields.
+      const methodKeys = keys.filter((key) => typeof data[key] === 'function');
+      const dataKeys = keys.filter((key) => typeof data[key] !== 'function');
       return {
         path: page.path,
         query: page.query,
         size: await page.size().catch(() => null),
-        dataKeys: Object.keys(data),
+        dataKeys,
+        methodKeys,
       };
     });
   },
@@ -1045,28 +1341,64 @@ const commands = {
     const keyPath = args[0];
     return withSession(config, flags, async (session) => {
       const page = await currentPageOrThrow(session.mp);
-      const value = keyPath ? await page.data(keyPath) : await page.data();
-      const found = keyPath ? value !== undefined : true;
+      if (!keyPath) {
+        return { path: page.path, keyPath: null, found: true, missing: false, value: await page.data() };
+      }
+      // page.data(keyPath) cannot distinguish a missing key from a key whose
+      // value is null/undefined, which made found:false look like "the field
+      // does not exist". Confirm against the full data object before saying
+      // the path is missing.
+      let value = await page.data(keyPath);
+      let found = value !== undefined;
+      if (!found) {
+        const all = await page.data().catch(() => null);
+        let reading = { found: false, value: null };
+        try {
+          reading = readKeyPath(all, keyPath);
+        } catch {
+          // An unusual keyPath (dashes, unusual characters) cannot be read
+          // locally; keep reporting it as not found instead of erroring.
+        }
+        if (reading.found) {
+          value = reading.value;
+          found = true;
+        }
+      }
       return {
         path: page.path,
-        keyPath: keyPath ?? null,
+        keyPath,
         found,
-        value: value === undefined ? null : value,
+        missing: !found,
+        value: found ? value : null,
       };
     });
   },
 
   async eval({ config, flags, args }) {
-    let code = readTextArg(requireArg(args, 0, 'expression'), 'expression');
-    if (!boolFlag(flags, 'raw')) {
+    const expression = readTextArg(requireArg(args, 0, 'expression'), 'expression');
+    const bindPage = boolFlag(flags, 'page');
+    const raw = boolFlag(flags, 'raw');
+    if (raw && bindPage) {
+      throw configError('--page cannot be combined with --raw; --raw already ships a complete function', 'conflicting-flags');
+    }
+    let code;
+    if (raw) {
+      code = expression;
+    } else if (bindPage) {
+      // The logic layer has no implicit page binding, so resolve the current
+      // page and call the body with it: --page makes `this` the page instance
+      // (this.xxx) instead of the global object, which avoids repeating
+      // getCurrentPages().slice(-1)[0] in every expression.
+      code = `() => {\n  const __page = (typeof getCurrentPages === 'function' ? getCurrentPages() : []).slice(-1)[0] ?? null;\n  return (function () { return (\n${expression}\n); }).call(__page);\n}`;
+    } else {
       // Put the closing paren on a new line so a trailing `// comment` can't
       // swallow it.
-      code = `() => (\n${code}\n)`;
+      code = `() => (\n${expression}\n)`;
     }
     return withSession(config, flags, async (session) => {
       try {
         const result = await session.mp.evaluate(code);
-        return { expression: code, result };
+        return { expression: code, mode: bindPage ? 'page' : 'logic-layer', ...describeEvalResult(result), result };
       } catch (err) {
         throw mapDevtoolsError(err);
       }
@@ -1348,8 +1680,24 @@ const commands = {
   async input({ config, flags, args }) {
     const selector = requireArg(args, 0, 'selector');
     const index = numberFlag(flags, 'index', null, { min: 0, max: 10000, integer: true });
+    if (flags.clear === '') {
+      // `--clear ""` makes the argument parser consume the empty string as the
+      // flag value, which then reads as false and hides the real mistake.
+      throw configError('--clear takes no value; write --clear and omit the empty string', 'conflicting-flags');
+    }
+    const clear = boolFlag(flags, 'clear');
     const flagValue = stringFlag(flags, 'value', null, { allowEmpty: true });
-    const value = flagValue === null ? requireArg(args, 1, 'value') : flagValue;
+    let value;
+    if (clear) {
+      // --clear is explicit: mixing it with a value is a caller mistake, and
+      // an empty --value alone is shell-dependent (PowerShell can drop "").
+      if (flagValue !== null || args[1] !== undefined) {
+        throw configError('--clear cannot be combined with a value; pass either --clear or --value <text>', 'conflicting-flags');
+      }
+      value = '';
+    } else {
+      value = flagValue === null ? requireArg(args, 1, 'value') : flagValue;
+    }
     const waitMs = numberFlag(flags, 'wait-ms', 300, { min: 0, max: 60000 });
     return withSession(config, flags, async (session) => {
       const page = await currentPageOrThrow(session.mp);
@@ -1373,11 +1721,28 @@ const commands = {
         await element.trigger('blur', { value });
         triggered.push('blur');
       }
-      let actual = null;
-      try {
-        actual = await element.value();
-      } catch {
-        /* some custom inputs do not expose value() */
+      const actual = await readElementValue(element);
+      if (clear) {
+        // Only report success when the field reads back empty; a silent
+        // element.input('') leaves the previous keyword in place on some inputs.
+        if (actual === null) {
+          // An unreadable value is not proof of an empty field. Report it as an
+          // assertion failure (like scroll-unverified) so a caller cannot
+          // mistake "could not verify" for "cleared".
+          throw new CliError(`input "${selector}" value could not be read back after --clear`, {
+            exitCode: EXIT.ASSERT,
+            code: 'input-clear-unverified',
+            data: { selector, index, requested: '', actual: null, triggered },
+          });
+        }
+        if (actual !== '') {
+          throw new CliError(`input "${selector}" still contains "${actual}" after --clear`, {
+            exitCode: EXIT.ASSERT,
+            code: 'input-clear-failed',
+            data: { selector, index, actual, requested: '' },
+          });
+        }
+        return { selector, index, value: '', actual, cleared: true, triggered, ok: true };
       }
       return { selector, index, value, actual, triggered, ok: true };
     });
@@ -2018,6 +2383,81 @@ const commands = {
       cwd: info?.cwd ?? null,
       startedAt: info?.startedAt ?? null,
     };
+  },
+
+  /**
+   * Run several commands in one devtools session instead of reconnecting for
+   * every step. Steps reuse the handlers above through flags.__session, stop
+   * at the first failure unless continueOnError is set, and report one
+   * envelope with the exit code of the failing step.
+   */
+  async batch({ config, flags }) {
+    if (flags.spec === undefined) throw configError('batch needs --spec @file with a steps array', 'missing-arg');
+    const spec = parseJsonArg(flags.spec, '--spec');
+    const steps = validateBatchSpec(spec);
+    const continueOnError = spec.continueOnError === true;
+    return withSession(config, flags, async (session) => {
+      // Failure diagnostics belong to the batch run, not to whichever step
+      // happens to fail, so inherit these unless a step overrides them.
+      const inherited = {};
+      for (const key of ['evidence-dir', 'no-diagnostics']) {
+        if (flags[key] !== undefined) inherited[key] = flags[key];
+      }
+      const results = [];
+      let failedAt = null;
+      let exitCode = EXIT.OK;
+      for (let index = 0; index < steps.length; index++) {
+        const step = steps[index];
+        const handler = commands[step.command];
+        // The shared session and the step name travel on step flags so the
+        // existing handlers (and the evidence report) stay untouched.
+        const stepFlags = { ...inherited, ...step.flags, __session: session, __command: step.command };
+        const startedAt = Date.now();
+        let outcome;
+        try {
+          outcome = normalizeStepResult(await handler({ config, flags: stepFlags, args: step.args, cmd: step.command }));
+        } catch (error) {
+          const mapped = error instanceof CliError ? error : mapDevtoolsError(error);
+          outcome = { exitCode: mapped.exitCode ?? EXIT.RUNTIME, code: mapped.code ?? 'command-failed', message: mapped.message, data: mapped.data ?? null };
+        }
+        const ok = outcome.exitCode === EXIT.OK;
+        results.push({
+          index,
+          command: step.command,
+          label: step.label,
+          argv: [step.command, ...step.args].join(' '),
+          ok,
+          exitCode: outcome.exitCode,
+          durationMs: Date.now() - startedAt,
+          data: outcome.data ?? null,
+          ...(ok ? {} : { error: { code: outcome.code ?? 'command-failed', message: outcome.message ?? 'step failed' } }),
+        });
+        if (!ok) {
+          // The report names the first failure and the envelope carries its
+          // exit code, even when continueOnError keeps later steps running.
+          if (failedAt === null) {
+            failedAt = index;
+            exitCode = outcome.exitCode;
+          }
+          if (!continueOnError) break;
+        }
+      }
+      const report = {
+        count: results.length,
+        requested: steps.length,
+        failed: results.filter((entry) => !entry.ok).length,
+        failedAt,
+        continueOnError,
+        steps: results,
+      };
+      if (exitCode === EXIT.OK) return report;
+      return {
+        exitCode,
+        code: 'batch-failed',
+        message: 'batch step ' + failedAt + ' (' + steps[failedAt].command + ') exited with code ' + exitCode,
+        data: report,
+      };
+    });
   },
 };
 

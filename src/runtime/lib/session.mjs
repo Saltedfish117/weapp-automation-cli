@@ -290,12 +290,22 @@ export async function openSession(config, flags = {}) {
   }
 }
 
-/** Convenience: run fn with a session and always dispose. */
-export async function withSession(config, flags, fn) {
-  const session = await openSession(config, flags);
+/**
+ * Run one command body against an already-open session: reset the evidence
+ * report, sample the device, arm diagnostics and normalize the result/error
+ * shape. The session stays open; whoever opened it owns disposal.
+ *
+ * @param {object} session open automator session from openSession()
+ * @param {Record<string, unknown>} flags CLI flags (also used as a channel for
+ *   __evidence and __diagnostics)
+ * @param {(session: object) => Promise<unknown>} fn command body
+ * @returns {Promise<unknown>} whatever fn returns, with evidence attached
+ */
+async function runInSession(session, flags, fn) {
   session.evidence = createEvidence();
   session.evidenceReport = session.evidence.report;
-  const command = process.argv[2] ?? 'command';
+  // batch passes the step name; standalone commands fall back to argv.
+  const command = typeof flags?.__command === 'string' ? flags.__command : (process.argv[2] ?? 'command');
   const interaction = command === 'tap' ? 'element-tap' : command === 'tap-text' ? 'text-tap'
     : command === 'input' ? 'input' : command === 'scroll' ? 'programmatic-scroll'
     : command === 'swipe' ? 'sdk-touch-events' : command === 'eval' ? 'direct-method'
@@ -312,7 +322,7 @@ export async function withSession(config, flags, fn) {
   } catch (error) { session.evidence.report.notes.push(`device unavailable: ${error.message}`); }
   session.diagnostics = createDiagnostics(session, {
     directory: typeof flags['evidence-dir'] === 'string' ? flags['evidence-dir'] : undefined,
-    command: process.argv[2] ?? 'command',
+    command,
     enabled: ![true, 'true', '1'].includes(flags['no-diagnostics']),
     evidence: session.evidenceReport,
   });
@@ -340,6 +350,18 @@ export async function withSession(config, flags, fn) {
       err.data = { ...(err.data && typeof err.data === 'object' ? err.data : {}), diagnostics, evidence: session.evidence.report };
     }
     throw err;
+  }
+}
+
+/** Convenience: run fn with a session and always dispose. */
+export async function withSession(config, flags, fn) {
+  // `batch` runs several commands in one devtools session and passes the
+  // already-open session through flags.__session instead of reconnecting.
+  const shared = flags?.__session;
+  if (shared) return runInSession(shared, flags, fn);
+  const session = await openSession(config, flags);
+  try {
+    return await runInSession(session, flags, fn);
   } finally {
     await session.dispose();
   }

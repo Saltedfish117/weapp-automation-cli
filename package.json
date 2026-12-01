@@ -1,6 +1,6 @@
 {
   "name": "weapp-automation-cli",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "WeChat DevTools automation CLI with managed skills for Codex, DeepSeek Harness, VS Code Copilot and Claude Code.",
   "license": "MIT",
   "repository": { "type": "git", "url": "git+https://github.com/Saltedfish117/weapp-automation-cli.git" },
